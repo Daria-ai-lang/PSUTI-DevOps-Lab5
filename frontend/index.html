@@ -1,93 +1,250 @@
-document.addEventListener('DOMContentLoaded', async () => {
-    const select = document.getElementById('eventSelect');
-    const btn = document.getElementById('testBtn');
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Лабораторная работа №5 — Вариант 19 | Проверка одновременного бронирования</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div>
+        <div class="badge-row">
+          <span class="tag">ПГУТИ • DevOps • Лаб. работа №5</span>
+          <span class="tag tag-accent">Вариант 19</span>
+        </div>
+        <h1>Проверка одновременного бронирования последних билетов</h1>
+        <p class="subtitle">
+          Параллельная отправка запросов к <code>POST /api/v1/reservations</code>, отображение успешных и отклонённых запросов и автоматическая проверка соблюдения квоты.
+        </p>
+      </div>
+      <div class="header-actions">
+        <div id="healthBadge" class="health-badge health-loading">
+          <span class="dot"></span>
+          <span id="healthText">Проверка бэкенда...</span>
+        </div>
+        <a href="/docs" target="_blank" rel="noopener" class="btn btn-secondary btn-sm">Swagger API ↗</a>
+      </div>
+    </header>
 
-    // 1. Загружаем список событий при старте страницы
-    try {
-        const response = await fetch('/api/v1/events?page_size=100&status=published'); // Берем только опубликованные
-        const data = await response.json();
-        
-        select.innerHTML = ''; // Очищаем "Загрузка..."
-        
-        if (data.data && data.data.length > 0) {
-            data.data.forEach(event => {
-                const option = document.createElement('option');
-                option.value = event.id;
-                // Показываем название события и сколько осталось билетов
-                option.textContent = `${event.title} (свободно: ${event.available_tickets})`;
-                select.appendChild(option);
-            });
-            btn.disabled = false; // Разблокируем кнопку
-        } else {
-            select.innerHTML = '<option value="">Нет доступных событий</option>';
-        }
-    } catch (error) {
-        select.innerHTML = '<option value="">Ошибка загрузки событий</option>';
-        console.error("Ошибка при загрузке событий:", error);
-    }
+    <div id="globalAlert" class="alert hidden" role="alert"></div>
 
-    // 2. Обработка нажатия на кнопку
-    btn.addEventListener('click', async () => {
-        const eventId = select.value;
-        const resultsDiv = document.getElementById('results');
+    <!-- Секция 1: Выбор мероприятия и его текущее состояние -->
+    <section class="card">
+      <div class="card-header">
+        <h2>1. Выбор мероприятия и контроль остатка</h2>
+        <button id="refreshEventsBtn" class="btn btn-secondary btn-sm" type="button">Обновить список</button>
+      </div>
 
-        if (!eventId) {
-            alert("Пожалуйста, выберите событие!");
-            return;
-        }
+      <div class="form-row">
+        <div class="form-group flex-grow">
+          <label for="eventSelect">Опубликованное мероприятие (отсортированы по наименьшему ненулевому остатку)</label>
+          <select id="eventSelect" disabled>
+            <option value="">Загрузка мероприятий...</option>
+          </select>
+        </div>
+      </div>
 
-        resultsDiv.innerHTML = '<p>Отправляем 10 одновременных запросов...</p>';
+      <div id="eventInfo" class="event-info hidden">
+        <div class="event-meta">
+          <div>
+            <strong id="infoTitle">—</strong>
+            <div class="meta-sub" id="infoDetails">—</div>
+          </div>
+          <div class="event-price" id="infoPrice">—</div>
+        </div>
 
-        const url = `/api/v1/reservations`;
+        <div class="stats-grid">
+          <div class="stat-box">
+            <span class="stat-label">Квота билетов</span>
+            <span class="stat-value" id="statQuota">0</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Продано</span>
+            <span class="stat-value" id="statSold">0</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Свободно</span>
+            <span class="stat-value stat-highlight" id="statAvailable">0</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Заполняемость</span>
+            <span class="stat-value" id="statOccupancy">0%</span>
+          </div>
+        </div>
 
-        const makeRequest = async () => {
-            const idempotencyKey = crypto.randomUUID(); 
-            
-            try {
-                const response = await fetch(url, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'Idempotency-Key': idempotencyKey
-                    },
-                    body: JSON.stringify({
-                        event_id: eventId,
-                        quantity: 1
-                    })
-                });
+        <div class="progress-wrap">
+          <div class="progress-bar">
+            <div id="occupancyBar" class="progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
 
-                const data = await response.json();
-                return {
-                    status: response.status,
-                    code: data.error ? data.error.code : 'SUCCESS',
-                    success: response.status === 201
-                };
-            } catch (e) {
-                return { status: 'ERROR', code: 'NETWORK_ERROR', success: false };
-            }
-        };
+        <div class="helper-tools">
+          <div class="helper-group">
+            <span class="helper-title">Подготовка стенда для проверки последних билетов:</span>
+            <div class="helper-controls">
+              <label class="inline-label" for="targetRemainingInput">Оставить свободно:</label>
+              <input id="targetRemainingInput" type="number" min="1" max="50" value="3" class="input-compact">
+              <button id="setRemainingBtn" class="btn btn-secondary btn-sm" type="button">
+                Применить к выбранному
+              </button>
+              <span class="divider-v"></span>
+              <label class="inline-label" for="newEventQuotaInput">Новое событие с квотой:</label>
+              <input id="newEventQuotaInput" type="number" min="1" max="50" value="5" class="input-compact">
+              <button id="createTestEventBtn" class="btn btn-secondary btn-sm" type="button">
+                Создать тестовое событие
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
 
-        const promises = Array.from({ length: 10 }, () => makeRequest());
-        const results = await Promise.all(promises);
+    <!-- Секция 2: Параметры конкурентного бронирования -->
+    <section class="card">
+      <div class="card-header">
+        <h2>2. Параметры одновременного бронирования</h2>
+      </div>
 
-        const successCount = results.filter(r => r.success).length;
-        const failCount = results.filter(r => !r.success).length;
+      <div class="params-grid">
+        <div class="form-group">
+          <label for="concurrencyInput">Количество одновременных запросов</label>
+          <input id="concurrencyInput" type="number" min="2" max="50" value="10">
+          <small class="hint">Рекомендуется больше, чем оставшихся билетов (например, 10–20)</small>
+        </div>
 
-        let html = `<h3>Результаты:</h3>`;
-        html += `<p class="success">✅ Успешно забронировано: ${successCount}</p>`;
-        html += `<p class="fail">❌ Отклонено: ${failCount}</p>`;
-        html += `<table><tr><th>Запрос</th><th>HTTP Статус</th><th>Код ошибки</th></tr>`;
-        
-        results.forEach((r, i) => {
-            const color = r.success ? 'green' : 'red';
-            html += `<tr style="color: ${color};">
-                <td>Запрос ${i + 1}</td>
-                <td>${r.status}</td>
-                <td>${r.code}</td>
-            </tr>`;
-        });
-        html += `</table>`;
-        
-        resultsDiv.innerHTML = html;
-    });
-});
+        <div class="form-group">
+          <label for="quantityInput">Билетов в одном запросе (quantity)</label>
+          <input id="quantityInput" type="number" min="1" max="10" value="1">
+          <small class="hint">Сколько билетов пытается купить каждый пользователь</small>
+        </div>
+
+        <div class="form-group">
+          <label for="idempotencyMode">Режим Idempotency-Key</label>
+          <select id="idempotencyMode">
+            <option value="unique" selected>Уникальный ключ для каждого запроса (разные покупатели)</option>
+            <option value="shared">Один общий ключ (проверка идемпотентности)</option>
+          </select>
+          <small class="hint">Для проверки гонки за последние билеты используйте уникальные ключи</small>
+        </div>
+      </div>
+
+      <div class="action-bar">
+        <button id="runTestBtn" class="btn btn-primary" type="button" disabled>
+          Запустить одновременное бронирование
+        </button>
+        <button id="rollbackLastBtn" class="btn btn-danger-outline hidden" type="button">
+          Отменить брони последнего запуска
+        </button>
+      </div>
+    </section>
+
+    <!-- Секция 3: Результаты и проверка квоты -->
+    <section id="resultsSection" class="card hidden">
+      <div class="card-header">
+        <h2>3. Результаты запуска и проверка инвариантов квоты</h2>
+        <span id="runDurationBadge" class="tag"></span>
+      </div>
+
+      <div id="quotaVerdict" class="verdict-banner"></div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <span class="kpi-label">Всего отправлено</span>
+          <span class="kpi-value" id="kpiTotal">0</span>
+        </div>
+        <div class="kpi-card kpi-success">
+          <span class="kpi-label">Успешно (HTTP 201)</span>
+          <span class="kpi-value" id="kpiSuccess">0</span>
+          <span class="kpi-sub" id="kpiSuccessTickets">0 билетов</span>
+        </div>
+        <div class="kpi-card kpi-fail">
+          <span class="kpi-label">Отклонено (409 / ошибки)</span>
+          <span class="kpi-value" id="kpiRejected">0</span>
+          <span class="kpi-sub" id="kpiRejectedHint">защита от перепродажи</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Продано / Квота</span>
+          <span class="kpi-value" id="kpiQuotaState">0 / 0</span>
+          <span class="kpi-sub" id="kpiRemainingDelta">Остаток: 0 → 0</span>
+        </div>
+      </div>
+
+      <!-- Блок автоматических проверок квоты -->
+      <div class="checks-panel">
+        <h3>Автоматическая проверка соблюдения квоты</h3>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Проверка</th>
+                <th>Фактические значения</th>
+                <th>Статус</th>
+              </tr>
+            </thead>
+            <tbody id="invariantChecksBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Детальная таблица запросов -->
+      <div class="requests-panel">
+        <div class="requests-header">
+          <h3>Детализация конкурентных запросов</h3>
+          <div class="filter-tabs" role="tablist">
+            <button class="filter-btn active" data-filter="all" type="button">Все (<span id="countAll">0</span>)</button>
+            <button class="filter-btn" data-filter="success" type="button">Успешные (<span id="countSuccess">0</span>)</button>
+            <button class="filter-btn" data-filter="rejected" type="button">Отклонённые (<span id="countRejected">0</span>)</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Idempotency-Key</th>
+                <th>Билетов</th>
+                <th>HTTP</th>
+                <th>Статус</th>
+                <th>Код / ID брони</th>
+                <th>Сообщение сервера</th>
+                <th>Время</th>
+              </tr>
+            </thead>
+            <tbody id="requestsTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Секция 4: История запусков -->
+    <section id="historySection" class="card hidden">
+      <div class="card-header">
+        <h2>4. История проверок в текущей сессии</h2>
+        <button id="clearHistoryBtn" class="btn btn-secondary btn-sm" type="button">Очистить</button>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Время</th>
+              <th>Мероприятие</th>
+              <th>Запросы</th>
+              <th>Успешно</th>
+              <th>Отклонено</th>
+              <th>Остаток (до → после)</th>
+              <th>Продано / Квота</th>
+              <th>Квота</th>
+            </tr>
+          </thead>
+          <tbody id="historyTableBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <script src="script.js"></script>
+</body>
+</html>
